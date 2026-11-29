@@ -3,8 +3,9 @@
 Для субтитров: pip install faster-whisper   Для ссылок: pip install yt-dlp
 Запуск: python app.py
 """
-import os, sys, json, subprocess, threading, datetime, shutil, zipfile, importlib, base64, time, urllib.request, urllib.error, re, math
+import os, sys, json, subprocess, threading, datetime, shutil, zipfile, importlib, base64, time, urllib.request, urllib.error, urllib.parse, hashlib, re, math
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 
 FROZEN = getattr(sys, 'frozen', False)
 if FROZEN:  # в --windowed сборке stdout/stderr нет, а tqdm/huggingface в них пишут
@@ -12,8 +13,8 @@ if FROZEN:  # в --windowed сборке stdout/stderr нет, а tqdm/huggingfa
         if getattr(sys, _n) is None: setattr(sys, _n, open(os.devnull, 'w'))
 APP_DIR = Path(sys.executable).resolve().parent if FROZEN else Path(__file__).resolve().parent
 
-VERSION = '1.0.0'                          # увеличивай при каждом релизе
-UPDATE_REPO = 'ВАШ_НИК/VideoDownloader'    # публичный GitHub-репозиторий, где лежат релизы
+VERSION = '1.1.0'                          # увеличивай при каждом релизе
+UPDATE_REPO = 'lluth77/VideoDownloaderLuth'    # публичный GitHub-репозиторий, где лежат релизы
 
 import webview
 
@@ -140,24 +141,40 @@ def _ver(v):
 
 
 def check_update():
-    """(тег, ссылка на exe) если на GitHub есть версия новее, иначе None."""
-    if not FROZEN or '/' not in UPDATE_REPO or UPDATE_REPO.startswith('ВАШ'): return None
+    """Словарь {tag, url, notes, size, sha256}, если на GitHub есть версия новее, иначе None. Ошибки сети пробрасываются."""
+    if '/' not in UPDATE_REPO or UPDATE_REPO.startswith('ВАШ'): return None
     req = urllib.request.Request(f'https://api.github.com/repos/{UPDATE_REPO}/releases/latest', headers={'User-Agent': 'VideoDownloader'})
     with urllib.request.urlopen(req, timeout=10) as r: d = json.load(r)
     tag = d.get('tag_name', '')
     if not tag or _ver(tag) <= _ver(VERSION): return None
     for a in d.get('assets', []):
-        if a['name'].lower().endswith('.exe'): return tag, a['browser_download_url']
+        if a['name'].lower().endswith('.exe'):
+            dg = str(a.get('digest') or '')
+            return {'tag': tag, 'url': a['browser_download_url'], 'notes': (d.get('body') or '').strip()[:1500],
+                    'size': int(a.get('size') or 0), 'sha256': dg[7:].lower() if dg.startswith('sha256:') else ''}
     return None
 
 
-def apply_update(url, cb=None):
-    """Качает новый exe рядом, затем маленький bat ждёт выхода программы, подменяет exe и запускает его."""
+def apply_update(info, cb=None):
+    """Качает новый exe рядом, проверяет размер и SHA-256, затем маленький bat ждёт выхода программы, подменяет exe и запускает его."""
     exe = Path(sys.executable).resolve()
     new = exe.with_suffix('.new')
     new.unlink(missing_ok=True)
-    fetch(url, new, cb)
-    if new.stat().st_size < 5_000_000: raise RuntimeError('скачанный файл слишком маленький, обновление отменено')
+    fetch(info['url'], new, cb)
+    size = new.stat().st_size
+
+    def bad(msg):
+        new.unlink(missing_ok=True)
+        raise RuntimeError(msg + ', обновление отменено, текущая версия не тронута')
+    if info.get('size') and size != info['size']: bad('размер скачанного файла не совпал с ожидаемым')
+    if info.get('sha256'):
+        h = hashlib.sha256()
+        with open(new, 'rb') as fh:
+            for ch in iter(lambda: fh.read(1 << 20), b''): h.update(ch)
+        if h.hexdigest() != info['sha256']: bad('контрольная сумма не совпала (файл повреждён)')
+    else:
+        with open(new, 'rb') as fh: head = fh.read(2)
+        if size < 5_000_000 or head != b'MZ': bad('скачанный файл не похож на программу')
     bat = APP_DIR / '_update.bat'
     bat.write_text(f'''@echo off
 chcp 65001 >nul
@@ -241,6 +258,55 @@ def manual_segments(text):
             raise ValueError(f'Конец отрезка должен быть позже начала: {part}')
         segs.append((start, end))
     return segs
+
+
+TR_LANGS = {'ru', 'en', 'es', 'de', 'fr', 'uk', 'pt', 'it', 'pl', 'tr', 'zh-CN', 'ja', 'ko', 'ar', 'hi'}
+
+
+def translate_one(text, lang):
+    """Перевод одной строки через бесплатный веб-переводчик (нужен интернет). Язык оригинала определяется сам."""
+    url = 'https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&dt=t&tl=' + urllib.parse.quote(lang) + '&q=' + urllib.parse.quote(text)
+    err = None
+    for k in range(3):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'}), timeout=15) as r:
+                d = json.loads(r.read().decode('utf-8'))
+            return ''.join(x[0] for x in d[0] if x and x[0]).strip() or text
+        except Exception as e:
+            err = e; time.sleep(1 + k)
+    raise err
+
+
+def translate_subs(items, words, lang, cb=None):
+    """Переводит реплики. Для субтитров по словам распределяет переведённые слова по времени исходной реплики."""
+    texts = [t for _, _, t in items]
+    out, done = [''] * len(texts), [0]
+
+    def job(i):
+        if texts[i].strip(): out[i] = translate_one(texts[i], lang)
+        done[0] += 1
+        if cb: cb(done[0] / max(1, len(texts)))
+    try:
+        with ThreadPoolExecutor(6) as ex: list(ex.map(job, range(len(texts))))
+    except Cancelled:
+        raise
+    except Exception as e:
+        raise RuntimeError(f'Не удалось перевести субтитры: {e}. Проверь интернет или отключи перевод')
+    new_items = [(a, b, t) for (a, b, _), t in zip(items, out)]
+    new_words, wi = [], 0
+    if words:
+        for (a, b, _), t in zip(items, out):
+            ws = []
+            while wi < len(words) and words[wi][0] < b + 0.05:
+                ws.append(words[wi]); wi += 1
+            toks = t.split()
+            if not toks: continue
+            t0, t1 = (ws[0][0], ws[-1][1]) if ws else (a, b)
+            tot, cur = sum(len(x) + 1 for x in toks), t0
+            for x in toks:
+                d = (t1 - t0) * (len(x) + 1) / tot
+                new_words.append((cur, cur + d, x)); cur += d
+    return new_items, new_words
 
 
 def transcribe(f, cb=None, words=False):
@@ -387,7 +453,7 @@ class Api:
         s._w = None; s._f = None; s._mx = False; s._last = 0
         s._cancel_event = threading.Event(); s._proc = None; s._proc_lock = threading.RLock()
         s._task_lock = threading.Lock(); s._clips = []; s._stem = ''; s._active_task = None
-        defaults = {'out': str(Path.home() / 'Downloads'), 'beep': False, 'openf': True, 'quality': '1080p', 'format': 'MP4', 'presets': {}}
+        defaults = {'out': str(Path.home() / 'Downloads'), 'beep': False, 'openf': True, 'quality': '1080p', 'format': 'MP4', 'presets': {}, 'autoupd': True}
         try:
             saved = json.loads(SETTINGS.read_text(encoding='utf-8'))
             if isinstance(saved, dict): defaults.update(saved)
@@ -395,6 +461,7 @@ class Api:
         s._out = defaults['out'] if Path(defaults['out']).exists() else str(Path.home() / 'Downloads')
         s._beep = bool(defaults['beep']); s._openf = bool(defaults['openf'])
         s._quality = defaults['quality'] if defaults['quality'] in ('480p','720p','1080p','2160p') else '1080p'
+        s._autoupd = bool(defaults.get('autoupd', True))
         s._presets = defaults['presets'] if isinstance(defaults.get('presets'), dict) else {}
         s._format = defaults['format'] if defaults['format'] in ('MP4','MKV','WEBM','MP3') else 'MP4'
         try:
@@ -403,7 +470,7 @@ class Api:
         except Exception: s._recent = []
 
     def _save_settings(s):
-        data = {'out': s._out, 'beep': s._beep, 'openf': s._openf, 'quality': s._quality, 'format': s._format, 'presets': s._presets}
+        data = {'out': s._out, 'beep': s._beep, 'openf': s._openf, 'quality': s._quality, 'format': s._format, 'presets': s._presets, 'autoupd': s._autoupd}
         try: SETTINGS.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
         except OSError: pass
 
@@ -447,32 +514,53 @@ class Api:
         if not getattr(s, '_upd_started', False):
             s._upd_started = True
             threading.Thread(target=s._upd_check, daemon=True).start()
-        return {'out': s._out, 'recent': s._recent, 'beep': s._beep, 'openf': s._openf, 'quality': s._quality, 'format': s._format, 'presets': s._presets}
+        return {'out': s._out, 'recent': s._recent, 'beep': s._beep, 'openf': s._openf, 'quality': s._quality, 'format': s._format, 'presets': s._presets, 'ver': VERSION, 'autoupd': s._autoupd}
 
     def _upd_check(s):
         time.sleep(6)  # пусть доиграет заставка
+        if FROZEN and s._autoupd: s._upd_query(False)
+
+    def _upd_query(s, manual):
         try: u = check_update()
-        except Exception: return
+        except Exception as e:
+            if manual: s.js('ui.updst(%s)' % json.dumps(f'Не удалось проверить: {e}'))
+            return
         if u:
             s._upd = u
-            s.js('if(confirm(%s))pywebview.api.do_update()' % json.dumps(f'Доступна новая версия {u[0]} (у вас {VERSION}). Обновить сейчас? Программа перезапустится.'))
+            s.js('ui.updask(%s,%s,%s)' % (json.dumps(u['tag']), json.dumps(VERSION), json.dumps(u['notes'])))
+        elif manual:
+            s.js('ui.updst(%s)' % json.dumps(f'У вас последняя версия ({VERSION})'))
+
+    def check_updates_now(s):
+        threading.Thread(target=s._upd_query, args=(True,), daemon=True).start()
+
+    def set_autoupd(s, v):
+        s._autoupd = bool(v); s._save_settings()
 
     def do_update(s):
         u = getattr(s, '_upd', None)
-        if u: threading.Thread(target=s._upd_run, args=(u[1],), daemon=True).start()
+        if not u: return
+        if not FROZEN: return s.js('ui.updfail("Обновление работает только в собранном exe")')
+        if s._active_task: return s.js('ui.updfail("Сейчас идёт загрузка или нарезка. Дождитесь завершения или отмените её, потом обновитесь.")')
+        threading.Thread(target=s._upd_run, args=(u,), daemon=True).start()
 
-    def _upd_run(s, url):
-        def st(t, cls='mu'): s.js("var e=document.querySelector('#dst');if(e){e.className=%s;e.textContent=%s}" % (json.dumps(cls), json.dumps(t)))
+    def _upd_run(s, u):
+        last = [0.0]
+
+        def st(t, force=False):
+            if force or time.time() - last[0] > 0.3:
+                last[0] = time.time(); s.js('ui.updprog(%s)' % json.dumps(t))
         try:
-            st('Скачиваю обновление…')
-            apply_update(url, lambda h, t, sp, n: st(f'Скачиваю обновление: {h * 100 // t}%' if h >= 0 else 'Обрыв связи, продолжаю…'))
+            st('Скачиваю обновление…', True)
+            apply_update(u, lambda h, t, sp, n: st(f'Скачиваю обновление: {h * 100 // t}% ({fmt_sz(h)} из {fmt_sz(t)})' if h >= 0 else 'Обрыв связи, продолжаю…'))
+            st('Перезапускаю…', True); time.sleep(0.5)
             os._exit(0)
         except Exception as e:
-            st(f'Не удалось обновить: {e}', 'er')
+            s.js('ui.updfail(%s)' % json.dumps(f'Не удалось обновить: {e}'))
 
     def save_preset(s, name, opts):
         name = str(name or '').strip()[:30]
-        keys = ('mode', 'len', 'count', 'subs', 'blur', 'norm', 'jump', 'sub_style', 'color', 'pos', 'font')
+        keys = ('mode', 'len', 'count', 'subs', 'blur', 'norm', 'jump', 'sub_style', 'color', 'pos', 'font', 'tr')
         if not name or not isinstance(opts, dict): return
         s._presets[name] = {k: opts[k] for k in keys if isinstance(opts.get(k), (str, int, float, bool))}
         s._save_settings()
@@ -491,7 +579,7 @@ class Api:
                 h = u.GetClipboardData(13)
                 if not h: return ''
                 ptr = k.GlobalLock(h)
-                try: return (ctypes.wstring_at(ptr) or '').strip()[:500]
+                try: return (ctypes.wstring_at(ptr) or '').strip()[:5000]
                 finally: k.GlobalUnlock(h)
             finally: u.CloseClipboard()
         except Exception: return ''
@@ -549,8 +637,9 @@ class Api:
         return proc
 
     def download(s, url, q, f, r1='', r2=''):
-        url = (url or '').strip()
-        if not re.match(r'^https?://', url, re.I): return s.js('ui.dlerr("Вставь корректную ссылку, начинающуюся с http:// или https://")')
+        urls = list(dict.fromkeys(re.findall(r'https?://[^\s<>"\']+', url or '', re.I)))
+        if not urls: return s.js('ui.dlerr("Вставь корректную ссылку, начинающуюся с http:// или https://")')
+        if len(urls) > 50: return s.js('ui.dlerr("Слишком много ссылок за раз: максимум 50")')
         if q not in ('480p','720p','1080p','2160p') or f not in ('MP4','MKV','WEBM','MP3'): return s.js('ui.dlerr("Выбраны неизвестные формат или качество")')
         rng = None
         if (r1 or r2):
@@ -559,59 +648,80 @@ class Api:
             if not ok: return s.js('ui.dlerr("Отрезок: укажи начало и конец (например 1:30 и 2:10), конец позже начала")')
             rng = (r1.strip(), r2.strip())
         if not s._begin_task('download'): return
-        threading.Thread(target=s._download, args=(url, q, f, rng), daemon=True).start()
+        threading.Thread(target=s._download, args=(urls, q, f, rng), daemon=True).start()
 
-    def _download(s, url, q, f, rng=None):
+    def _download(s, urls, q, f, rng=None):
+        """Качает ссылки по очереди. Ошибка одной ссылки не останавливает остальные."""
+        n, ok, have, bad, last, errs = len(urls), 0, 0, 0, None, []
         try:
-            ensure_ffmpeg(s._ffcb('dlp'))
-            env = {**os.environ, 'PYTHONIOENCODING': 'utf-8', 'PYTHONUTF8': '1'}
-            tag = f' [{rng[0].replace(":", ".")}-{rng[1].replace(":", ".")}]' if rng else ''
-            fa = ['-f', 'ba/b', '-x', '--audio-format', 'mp3', '--audio-quality', '0'] if f == 'MP3' else \
-                ['-f', f"bv*[height<={q.rstrip('p')}]+ba/b", '--merge-output-format', f.lower()]
-            if FROZEN and not YTDLP_EXE.exists(): s._pg(0, 'Загружаю yt-dlp, один раз…', True, 'dlp')
-            base = [*ytdlp_cmd(), *fa,
-                    '-o', os.path.join(s._out, f'%(title).80s{tag}.%(ext)s'), '--no-playlist']
-            if rng: base += ['--download-sections', f'*{rng[0]}-{rng[1]}', '--force-keyframes-at-cuts']
-            s._pg(0, 'Проверяю, не скачано ли уже…', True, 'dlp')
-            pre = sh(base + ['--print', 'filename', url], env=env).stdout.strip().splitlines()
-            s._chk()
-            name = (os.path.splitext(pre[-1])[0] + '.mp3') if pre and f == 'MP3' else (pre[-1] if pre else '')
-            if name and os.path.isfile(name):
-                s._f = name
-                return s.js(f'ui.have({json.dumps(os.path.basename(name))})')
-            for attempt in (0, 1):
-                p = s._run(base + ['--newline', '--progress-template', 'download:DL|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s',
-                                   '--print', 'after_move:filepath', '--no-simulate', url],
-                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding='utf-8', errors='replace', env=env)
-                path, tail = None, []
-                for line in p.stdout:
-                    line = line.strip()
-                    if line.startswith('DL|'):
-                        try:
-                            _, pc, sp, eta = [x.strip() for x in line.split('|')[:4]]
-                            s._pg(float(pc.rstrip('%')), f'Скачиваю: {pc} • {sp} • осталось {eta}', False, 'dlp')
-                        except ValueError: pass
-                    elif line:
-                        tail.append(line)
-                        if os.path.isfile(line): path = line
-                p.wait(); s._chk()
-                if p.returncode == 0 and path: break
-                if attempt == 0 and not getattr(s, '_updated', False):
-                    s._updated = True
-                    s._pg(0, 'Обновляю yt-dlp и пробую ещё раз…', True, 'dlp')
-                    sh([str(YTDLP_EXE), '-U'] if FROZEN else [sys.executable, '-m', 'pip', 'install', '-U', 'yt-dlp', '--default-timeout=100'])
-                    continue
-                raise RuntimeError(tail[-1] if tail else 'ошибка yt-dlp')
-            s._f = path
-            item = s._item(os.path.basename(path), f'{os.path.getsize(path) / 1048576:.1f} МБ • {q if f != "MP3" else "MP3"}', os.path.dirname(path), path)
-            s.js(f'ui.dl({json.dumps(item)})')
-            s._finish()
+            for i, url in enumerate(urls, 1):
+                s._chk()
+                try: kind, val = s._dl_one(url, q, f, rng, f'[{i}/{n}] ' if n > 1 else '')
+                except Cancelled: raise
+                except Exception as e:
+                    if n == 1: raise
+                    bad += 1; errs.append(f'{i}) {str(e)[:120]}'); continue
+                if kind == 'have':
+                    have += 1; last = val
+                    if n == 1: return s.js(f'ui.have({json.dumps(os.path.basename(val))})')
+                else:
+                    ok += 1; last = val['first']
+                    s.js(f'ui.dl({json.dumps(val)})' if n == 1 else f'ui.dlq_item({json.dumps(val)})')
+            if ok: s._finish()
+            if n > 1:
+                msg = f'Готово: скачано {ok} из {n}' + (f', уже было {have}' if have else '') + (f', с ошибкой {bad}: ' + ' | '.join(errs) if bad else '')
+                s.js(f'ui.dlq_done({json.dumps(msg)}, {json.dumps(os.path.basename(last) if last else "")}, {1 if bad else 0})')
         except Cancelled:
             s.js('ui.cancelled()')
         except Exception as e:
             s.js(f'ui.dlerr({json.dumps(str(e))})')
         finally:
             s._end_task()
+
+    def _dl_one(s, url, q, f, rng, pre=''):
+        """Одна ссылка. Возвращает ('have', путь) если уже скачано или ('ok', запись для списка). Ошибки пробрасывает."""
+        def pg(p, t, force=False): s._pg(p, pre + t, force, 'dlp')
+        ensure_ffmpeg(s._ffcb('dlp'))
+        env = {**os.environ, 'PYTHONIOENCODING': 'utf-8', 'PYTHONUTF8': '1'}
+        tag = f' [{rng[0].replace(":", ".")}-{rng[1].replace(":", ".")}]' if rng else ''
+        fa = ['-f', 'ba/b', '-x', '--audio-format', 'mp3', '--audio-quality', '0'] if f == 'MP3' else \
+            ['-f', f"bv*[height<={q.rstrip('p')}]+ba/b", '--merge-output-format', f.lower()]
+        if FROZEN and not YTDLP_EXE.exists(): pg(0, 'Загружаю yt-dlp, один раз…', True)
+        base = [*ytdlp_cmd(), *fa,
+                '-o', os.path.join(s._out, f'%(title).80s{tag}.%(ext)s'), '--no-playlist']
+        if rng: base += ['--download-sections', f'*{rng[0]}-{rng[1]}', '--force-keyframes-at-cuts']
+        pg(0, 'Проверяю, не скачано ли уже…', True)
+        names = sh(base + ['--print', 'filename', url], env=env).stdout.strip().splitlines()
+        s._chk()
+        name = (os.path.splitext(names[-1])[0] + '.mp3') if names and f == 'MP3' else (names[-1] if names else '')
+        if name and os.path.isfile(name):
+            s._f = name
+            return 'have', name
+        for attempt in (0, 1):
+            p = s._run(base + ['--newline', '--progress-template', 'download:DL|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s',
+                               '--print', 'after_move:filepath', '--no-simulate', url],
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding='utf-8', errors='replace', env=env)
+            path, tail = None, []
+            for line in p.stdout:
+                line = line.strip()
+                if line.startswith('DL|'):
+                    try:
+                        _, pc, sp, eta = [x.strip() for x in line.split('|')[:4]]
+                        pg(float(pc.rstrip('%')), f'Скачиваю: {pc} • {sp} • осталось {eta}')
+                    except ValueError: pass
+                elif line:
+                    tail.append(line)
+                    if os.path.isfile(line): path = line
+            p.wait(); s._chk()
+            if p.returncode == 0 and path: break
+            if attempt == 0 and not getattr(s, '_updated', False):
+                s._updated = True
+                pg(0, 'Обновляю yt-dlp и пробую ещё раз…', True)
+                sh([str(YTDLP_EXE), '-U'] if FROZEN else [sys.executable, '-m', 'pip', 'install', '-U', 'yt-dlp', '--default-timeout=100'])
+                continue
+            raise RuntimeError(tail[-1] if tail else 'ошибка yt-dlp')
+        s._f = path
+        return 'ok', s._item(os.path.basename(path), f'{os.path.getsize(path) / 1048576:.1f} МБ • {q if f != "MP3" else "MP3"}', os.path.dirname(path), path)
 
     def cut(s, o):
         if not s._f or not Path(s._f).is_file(): return s.js('ui.err("Сначала выберите существующий видеофайл")')
@@ -706,6 +816,13 @@ class Api:
                     eta = (time.time() - t0) * (1 - fr) / fr if fr > 0.02 else 0
                     s._pg(10 + 30 * fr, f'Распознаю речь: {int(fr * 100)}%' + (f' • осталось {fmt_t(eta)}' if eta else ''))
                 items, words = transcribe(f, tcb, style == 'word'); base = 40
+                tl = str(o.get('tr') or '')
+                if tl in TR_LANGS and items:
+                    s._pg(40, 'Перевожу субтитры…', True)
+
+                    def trcb(fr):
+                        s._chk(); s._pg(40, f'Перевожу субтитры: {int(fr * 100)}%')
+                    items, words = translate_subs(items, words, tl, trcb)
             blur, norm = bool(o.get('blur')), bool(o.get('norm'))
             n, tot, done, t0 = len(segs), sum(b - a for a, b in segs), 0.0, time.time()
             for i, (a, b) in enumerate(segs, 1):
@@ -848,6 +965,10 @@ textarea{background:var(--in);border:1px solid var(--line);border-radius:12px;pa
 .cl .im{aspect-ratio:9/16;background:#000 center/cover;position:relative;margin-bottom:8px}.cl small{color:var(--mu);padding:0 8px;display:block;font-size:12px}
 .cl .im .ib{position:absolute;right:6px;bottom:6px;width:34px;height:30px;background:#000a;color:#fff}
 .loc{margin-left:auto;display:flex;align-items:center}.loc b{color:var(--tx);font-weight:500;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-left:6px}
+.url{height:auto;min-height:54px}.url textarea{background:none;border:0;border-radius:0;padding:15px 0;height:54px;line-height:24px;overflow:hidden}
+#updm{position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:900;display:flex;align-items:center;justify-content:center}
+.mbox{background:var(--card);border:1px solid var(--line);border-radius:20px;padding:24px;max-width:540px;width:90%}.mbox h3{font-size:20px;margin-bottom:12px}
+#updn{color:var(--mu);white-space:pre-wrap;max-height:260px;overflow:auto;margin-bottom:20px;user-select:text;line-height:1.5}.mbox .btn{height:46px}
 </style></head><body><div class="app">
 <aside><div class="logo"><i data-i="play"></i>VideoDownloader</div><div class="nav">
 <a class="on" data-go="home"><i data-i="home"></i>Главная</a><a data-go="downloads"><i data-i="download"></i>Загрузки</a>
@@ -858,7 +979,7 @@ textarea{background:var(--in);border:1px solid var(--line);border-radius:12px;pa
 <section class="page active" id="page-home">
 <div class="page-title">Главная</div>
 <section class="card hero" id="hero"><div class="art"><div class="scr"></div><div class="tri"></div></div><h1>Скачивай видео<br>по ссылке</h1><div class="mu" style="margin-bottom:20px">Поддерживаются YouTube, TikTok, VK и другие платформы</div>
-<div class="row"><div class="url"><i data-i="link"></i><input type="text" id="url" placeholder="Вставьте ссылку на видео..."></div><button class="btn" id="dl"><i data-i="download"></i>Скачать</button><button class="btn ghost" id="dcancel" hidden>Отмена</button></div>
+<div class="row"><div class="url"><i data-i="link"></i><textarea id="url" rows="1" placeholder="Вставьте ссылку на видео (можно несколько, по одной в строке)…"></textarea></div><button class="btn" id="dl"><i data-i="download"></i>Скачать</button><button class="btn ghost" id="dcancel" hidden>Отмена</button></div>
 <div class="sel">Формат: <select id="fm"><option>MP4</option><option>MKV</option><option>WEBM</option><option>MP3</option></select>Качество: <select id="q"><option>1080p</option><option>720p</option><option>480p</option><option>2160p</option></select><span class="row mu">Отрезок: <input type="text" id="r1" placeholder="0:30" style="width:64px;flex:none;background:var(--in);border-radius:8px;padding:8px 10px"> – <input type="text" id="r2" placeholder="1:10" style="width:64px;flex:none;background:var(--in);border-radius:8px;padding:8px 10px"></span><span class="loc">Папка: <b id="p1"></b><button class="ib2" id="pd1">Изменить</button></span></div><div id="dst" class="mu" style="margin-top:14px"></div><div class="bar" id="dbar" hidden style="margin-top:8px"><i id="dfill"></i></div></section>
 </section>
 <section class="page" id="page-downloads">
@@ -876,7 +997,7 @@ textarea{background:var(--in);border:1px solid var(--line);border-radius:12px;pa
 <span id="cw" class="row mu" hidden>Клипов: <select id="cnt"><option>3</option><option selected>5</option><option>10</option><option>20</option></select></span>
 <span class="row mu" style="margin-left:auto">Субтитры <label class="sw"><input type="checkbox" id="subs"><i></i></label></span></div>
 <div class="row mu">Пресет: <select id="pre"><option value="">Пресет…</option></select><button class="ib2" id="psave">Сохранить настройки</button><button class="ib2" id="pdel">Удалить</button></div>
-<div class="row mu" id="sst" hidden>Субтитры: <select id="sstyle"><option value="word">Слова (TikTok)</option><option value="classic">Классика</option></select><span class="row wo">Цвет <select id="scol"><option>Жёлтый</option><option>Зелёный</option><option>Красный</option><option>Голубой</option><option>Белый</option></select></span><span class="row wo">Положение <select id="spos"><option>Снизу</option><option>По центру</option><option>Сверху</option></select></span><span class="row wo">Шрифт <select id="sfont"><option>Impact</option><option>Arial Black</option><option>Segoe UI Black</option><option>Bahnschrift</option></select></span></div>
+<div class="row mu" id="sst" hidden style="flex-wrap:wrap">Субтитры: <select id="sstyle"><option value="word">Слова (TikTok)</option><option value="classic">Классика</option></select><span class="row wo">Цвет <select id="scol"><option>Жёлтый</option><option>Зелёный</option><option>Красный</option><option>Голубой</option><option>Белый</option></select></span><span class="row wo">Положение <select id="spos"><option>Снизу</option><option>По центру</option><option>Сверху</option></select></span><span class="row wo">Шрифт <select id="sfont"><option>Impact</option><option>Arial Black</option><option>Segoe UI Black</option><option>Bahnschrift</option></select></span><span class="row">Перевод <select id="strl"><option value="">Без перевода</option><option value="ru">Русский</option><option value="en">English</option><option value="uk">Українська</option><option value="es">Español</option><option value="de">Deutsch</option><option value="fr">Français</option><option value="it">Italiano</option><option value="pt">Português</option><option value="pl">Polski</option><option value="tr">Türkçe</option><option value="ar">العربية</option><option value="hi">हिन्दी</option><option value="zh-CN">中文</option><option value="ja">日本語</option><option value="ko">한국어</option></select></span></div>
 <div class="row mu"><span class="row">Размытый фон <label class="sw"><input type="checkbox" id="blur"><i></i></label></span><span class="row">Нормализовать звук <label class="sw"><input type="checkbox" id="norm" checked><i></i></label></span><span class="row">Вырезать паузы <label class="sw"><input type="checkbox" id="jump"><i></i></label></span></div>
 <textarea id="man" hidden placeholder="Тайминги: 0:30-1:10, 2:00-2:45"></textarea>
 <div class="row mu">Сохранять в: <b id="p2" style="color:var(--tx);font-weight:500;margin-left:6px"></b><button class="ib2" id="pd2">Изменить</button></div><div class="row"><button class="btn" id="go"><i data-i="cut"></i>Нарезать</button><button class="btn ghost" id="cancel" hidden>Отмена</button><span id="pt" class="mu"></span></div><div class="bar" id="bar" hidden><i id="fill"></i></div>
@@ -889,16 +1010,20 @@ textarea{background:var(--in);border:1px solid var(--line);border-radius:12px;pa
 <div class="lab">Формат по умолчанию:</div><select id="df" style="width:100%;padding:15px"><option>MP4</option><option>MKV</option><option>WEBM</option><option>MP3</option></select>
 <div class="lab">Путь сохранения:</div><div class="pa"><i data-i="folder"></i><span id="path"></span><button class="ib" id="pd"><i data-i="dots"></i></button></div>
 <div class="tg"><i data-i="wave"></i><span>Звуковой сигнал по завершении</span><label class="sw"><input type="checkbox" id="beep"><i></i></label></div>
-<div class="tg"><i data-i="folder"></i><span>Открывать папку после загрузки</span><label class="sw"><input type="checkbox" id="openf" checked><i></i></label></div></section>
+<div class="tg"><i data-i="folder"></i><span>Открывать папку после загрузки</span><label class="sw"><input type="checkbox" id="openf" checked><i></i></label></div>
+<div class="tg"><i data-i="download"></i><span>Проверять обновления при запуске</span><label class="sw"><input type="checkbox" id="autoupd" checked><i></i></label></div>
+<div class="tg"><i data-i="info"></i><span>Версия: <b id="ver" style="color:var(--tx)"></b><span id="updst" class="mu" style="margin-left:12px"></span></span><button class="ib2" id="updchk">Проверить обновления</button></div></section>
 </section>
 <section class="page" id="page-about">
 <div class="page-title">О программе</div>
 <section class="card about-card"><div class="hd"><i data-i="info"></i><h2>VideoDownloader</h2></div>
 <p>Приложение для загрузки видео по ссылкам и нарезки длинных роликов на вертикальные клипы формата 9:16.</p>
 <p><b>Возможности:</b> загрузка через yt-dlp, обработка через FFmpeg, автоматическая и ручная нарезка, распознавание речи и субтитры через faster-whisper.</p>
-<p>Настройки и история хранятся локально рядом с приложением.</p></section>
+<p>Настройки и история хранятся локально рядом с приложением.</p>
+<p>Версия: <b id="ver2" style="color:var(--tx)"></b></p></section>
 </section>
 </main>
+<div id="updm" hidden><div class="mbox"><h3 id="updt"></h3><div id="updn"></div><div class="row" id="updbtn"><button class="btn" id="updy">Обновить</button><button class="btn ghost" id="updl">Не сейчас</button></div></div></div>
 <script>
 const $=s=>document.querySelector(s),P={
 home:'<path d="M3 11l9-8 9 8M5 10v10h14V10"/>',download:'<path d="M12 3v12m0 0l-4-4m4 4l4-4M4 20h16"/>',
@@ -950,20 +1075,32 @@ dl(it){stop();$('#dbar').hidden=true;$('#dst').textContent='Скачано: '+it
 have(n){stop();$('#dbar').hidden=true;$('#dst').className='mu';$('#dst').textContent='Уже скачано, повторно не качаю: '+n;ui.picked(n)},
 dlerr(m){stop();$('#dbar').hidden=true;$('#dst').textContent=m;$('#dst').className='er'},
 busy(){alert('Другая операция ещё выполняется. Дождись её завершения или отмени её.')}};
-$('#url').addEventListener('keydown',e=>{if(e.key==='Enter')$('#dl').click()});
+const ug=()=>{const t=$('#url');t.style.height='54px';const h=Math.min(t.scrollHeight,54+24*4);t.style.height=h+'px';t.style.overflowY=t.scrollHeight>h?'auto':'hidden'};
+$('#url').addEventListener('input',ug);
+$('#url').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();$('#dl').click()}});
+Object.assign(ui,{updask(tag,cur,notes){$('#updt').textContent='Доступна версия '+tag+' (у вас '+cur+')';$('#updn').textContent=notes?'Что нового:\n'+notes:'Список изменений не указан.';$('#updy').hidden=false;$('#updl').textContent='Не сейчас';$('#updbtn').hidden=false;$('#updm').hidden=false;$('#updst').textContent='Доступна версия '+tag},
+updprog(t){$('#updm').hidden=false;$('#updt').textContent='Обновление';$('#updn').textContent=t;$('#updbtn').hidden=true},
+updfail(m){$('#updm').hidden=false;$('#updt').textContent='Обновление не выполнено';$('#updn').textContent=m;$('#updy').hidden=true;$('#updl').textContent='Закрыть';$('#updbtn').hidden=false},
+updst(t){$('#updst').textContent=t},
+dlq_item(it){add(it)},
+dlq_done(m,n,bad){stop();$('#dbar').hidden=true;$('#dst').className=bad?'er':'mu';$('#dst').textContent=m;if(n)ui.picked(n)}});
+$('#updy').onclick=()=>pywebview.api.do_update();$('#updl').onclick=()=>{$('#updm').hidden=true};
+$('#updchk').onclick=()=>{$('#updst').textContent='Проверяю…';pywebview.api.check_updates_now()};
+$('#autoupd').onchange=()=>pywebview.api.set_autoupd($('#autoupd').checked);
+addEventListener('pywebviewready',()=>pywebview.api.state().then(s=>{$('#autoupd').checked=s.autoupd!==false;$('#ver').textContent=$('#ver2').textContent=s.ver}));
 const BUILTIN={TikTok:{len:30,blur:false,norm:true,subs:true,sub_style:'word',jump:false},Shorts:{len:60,blur:false,norm:true,subs:true,sub_style:'word',jump:false},Reels:{len:90,blur:false,norm:true,subs:true,sub_style:'word',jump:false}};
 let UP={},lastClip='';
-const getOpts=()=>({mode,len:$('#len').value,manual:$('#man').value,count:$('#cnt').value,subs:$('#subs').checked,blur:$('#blur').checked,norm:$('#norm').checked,jump:$('#jump').checked,sub_style:$('#sstyle').value,color:$('#scol').value,pos:$('#spos').value,font:$('#sfont').value});
+const getOpts=()=>({mode,len:$('#len').value,manual:$('#man').value,count:$('#cnt').value,subs:$('#subs').checked,blur:$('#blur').checked,norm:$('#norm').checked,jump:$('#jump').checked,sub_style:$('#sstyle').value,tr:$('#strl').value,color:$('#scol').value,pos:$('#spos').value,font:$('#sfont').value});
 function syncSub(){$('#sst').hidden=!$('#subs').checked;document.querySelectorAll('.wo').forEach(e=>e.hidden=$('#sstyle').value!='word')}
 function applyOpts(o){const set=(id,k)=>{if(o[k]!==undefined){const e=$(id);if(e.type==='checkbox')e.checked=!!o[k];else e.value=o[k]}};
- set('#len','len');set('#cnt','count');['subs','blur','norm','jump'].forEach(k=>set('#'+k,k));set('#sstyle','sub_style');set('#scol','color');set('#spos','pos');set('#sfont','font');
+ set('#len','len');set('#cnt','count');['subs','blur','norm','jump'].forEach(k=>set('#'+k,k));set('#sstyle','sub_style');set('#strl','tr');set('#scol','color');set('#spos','pos');set('#sfont','font');
  if(o.mode){const b=document.querySelector(`[data-m="${o.mode}"]`);if(b)b.click()}syncSub()}
 function fillPresets(){$('#pre').innerHTML='<option value="">Пресет…</option>'+Object.keys(BUILTIN).concat(Object.keys(UP)).map(n=>`<option>${esc(n)}</option>`).join('')}
 $('#subs').onchange=$('#sstyle').onchange=syncSub;
 $('#pre').onchange=()=>{const n=$('#pre').value;if(n)applyOpts(BUILTIN[n]||UP[n])};
 $('#psave').onclick=()=>{const n=(prompt('Название пресета:')||'').trim();if(!n)return;const o=getOpts();delete o.manual;UP[n]=o;pywebview.api.save_preset(n,o);fillPresets();$('#pre').value=n};
 $('#pdel').onclick=()=>{const n=$('#pre').value;if(UP[n]){delete UP[n];pywebview.api.delete_preset(n);fillPresets()}};
-function pasteCheck(){if($('#url').value.trim())return;pywebview.api.clipboard().then(t=>{if(t&&/^https?:\/\//i.test(t)&&t!==lastClip){lastClip=t;$('#url').value=t.split(/\s/)[0];$('#dst').className='mu';$('#dst').textContent='Ссылка подхвачена из буфера обмена'}})}
+function pasteCheck(){if($('#url').value.trim())return;pywebview.api.clipboard().then(t=>{if(t&&/^https?:\/\//i.test(t)&&t!==lastClip){lastClip=t;const L=t.match(/https?:\/\/[^\s<>"']+/g)||[];$('#url').value=L.join('\n');ug();$('#dst').className='mu';$('#dst').textContent=L.length>1?'Ссылки подхвачены из буфера обмена: '+L.length:'Ссылка подхвачена из буфера обмена'}})}
 addEventListener('pywebviewready',()=>{pywebview.api.state().then(s=>{UP=s.presets||{};fillPresets()});pasteCheck()});addEventListener('focus',pasteCheck);syncSub();fillPresets();
 /* ===== Новогодняя заставка при запуске (5 сек). Чтобы отключить: INTRO=false. Пропуск: клик или любая клавиша ===== */
 (function(){
